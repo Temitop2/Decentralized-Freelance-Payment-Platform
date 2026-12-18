@@ -23,7 +23,9 @@
 //!   `fund` accept only listed tokens. Only standard SEP-41 / Stellar Asset
 //!   Contract tokens belong on the list: `fund` also rejects a fee-on-transfer
 //!   token by checking the balance it received.
-//! - The admin can upgrade the contract bytecode in place with `set_code`; the
+//! - Upgrading the bytecode is two-step and timelocked: `set_code` stages the new
+//!   WASM hash, `apply_code_upgrade` switches to it after
+//!   [`CODE_UPGRADE_TIMELOCK_SECONDS`], and `cancel_code_upgrade` drops it. The
 //!   contract address and all storage (escrows, balances held) are preserved.
 //! - Persistent and instance storage entries are TTL-extended on every mutation
 //!   and on reads, so live escrows do not fall out of the ledger.
@@ -77,6 +79,10 @@ const STRKEY_LEN: u32 = 56;
 /// Seconds a proposed dispute-contract rotation must wait before it can be
 /// applied. Gives participants notice to inspect the new contract or exit.
 pub const DISPUTE_CONTRACT_TIMELOCK_SECONDS: u64 = 2 * 24 * 60 * 60;
+/// Seconds a proposed bytecode upgrade must wait before it can be applied. Gives
+/// users time to notice it on-chain, pause activity or exit, and gives the admin
+/// time to cancel a mistaken or unauthorised proposal.
+pub const CODE_UPGRADE_TIMELOCK_SECONDS: u64 = 2 * 24 * 60 * 60;
 /// Default anti-griefing bond withheld from the dispute initiator (0 = off).
 pub const DEFAULT_DISPUTE_BOND: i128 = 0;
 /// Default maximum number of concurrently open disputes per address
@@ -117,6 +123,8 @@ pub enum DataKey {
     TokenAllowlistActive,
     /// Whether a token address is on the allowlist.
     AllowedToken(Address),
+    /// A proposed bytecode upgrade and the timestamp it becomes applicable.
+    PendingCodeUpgrade,
     /// Amount of a milestone returned to the client, by (escrow id, index).
     MilestoneRefund(u64, u32),
 }
@@ -127,6 +135,15 @@ pub enum DataKey {
 pub struct PendingDisputeContract {
     pub new_contract: Address,
     /// Unix timestamp at (or after) which the rotation may be applied.
+    pub effective_at: u64,
+}
+
+/// A queued bytecode upgrade awaiting its timelock.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingCodeUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    /// Unix timestamp at (or after) which the upgrade may be applied.
     pub effective_at: u64,
 }
 
@@ -346,6 +363,26 @@ pub struct TokenAllowlistUpdated {
     pub admin: Address,
     pub token: Address,
     pub allowed: bool,
+}
+
+/// Admin proposed a bytecode upgrade; it takes effect only after the timelock,
+/// via `apply_code_upgrade` (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpgradeProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub effective_at: u64,
+}
+
+/// Admin cancelled a pending bytecode upgrade (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpgradeCancelled {
+    #[topic]
+    pub admin: Address,
+    pub cancelled_wasm_hash: BytesN<32>,
 }
 
 /// Admin paused escrow operations.
@@ -712,13 +749,17 @@ impl EscrowContract {
         Ok(())
     }
 
-    /// Upgrade the contract to a new WASM binary. Admin only.
+    /// Step 1 of a two-step upgrade: stage new WASM bytecode. Admin only.
+    ///
+    /// Nothing changes yet. The upgrade can be applied with
+    /// [`apply_code_upgrade`] once [`CODE_UPGRADE_TIMELOCK_SECONDS`] have
+    /// passed, and cancelled any time before then with [`cancel_code_upgrade`].
+    /// Proposing again replaces any pending proposal and restarts the timelock.
     ///
     /// `new_wasm_hash` must be the hash of bytecode already installed on the
-    /// network (`stellar contract install`); the host traps if it is unknown. The
-    /// contract address, instance and persistent storage are kept, so active
-    /// escrows and the funds they hold survive the upgrade. The new code takes
-    /// effect from the next invocation, not within this call.
+    /// network (`stellar contract install`); the host traps on apply if it is
+    /// unknown. Emits `CodeUpgradeProposed` with the hash and the time it
+    /// becomes applicable, and [`pending_code_upgrade`] reads it back.
     ///
     /// The admin should be a multisig account: this entry point controls all
     /// held funds. Pausing first (`pause`) is advisable for a non-trivial upgrade.
@@ -729,16 +770,96 @@ impl EscrowContract {
             .get(&DataKey::Admin)
             .ok_or(EscrowError::NotInitialized)?;
         admin.require_auth();
+        let effective_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(CODE_UPGRADE_TIMELOCK_SECONDS)
+            .ok_or(EscrowError::Overflow)?;
+        env.storage().instance().set(
+            &DataKey::PendingCodeUpgrade,
+            &PendingCodeUpgrade {
+                new_wasm_hash: new_wasm_hash.clone(),
+                effective_at,
+            },
+        );
+        Self::extend_instance(&env);
+
+        CodeUpgradeProposed {
+            admin,
+            new_wasm_hash,
+            effective_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2 of a two-step upgrade: switch to the staged bytecode once the
+    /// timelock has elapsed. Admin only.
+    ///
+    /// The contract address, instance and persistent storage are kept, so active
+    /// escrows and the funds they hold survive the upgrade. The new code takes
+    /// effect from the next invocation, not within this call. Fails with
+    /// `NoPendingCodeUpgrade` when nothing is staged and with
+    /// `CodeUpgradeTimelockActive` before `effective_at`.
+    pub fn apply_code_upgrade(env: Env) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let pending: PendingCodeUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCodeUpgrade)
+            .ok_or(EscrowError::NoPendingCodeUpgrade)?;
+        if env.ledger().timestamp() < pending.effective_at {
+            return Err(EscrowError::CodeUpgradeTimelockActive);
+        }
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingCodeUpgrade);
         env.deployer()
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
+            .update_current_contract(ContractExecutable::Wasm(pending.new_wasm_hash.clone()));
         Self::extend_instance(&env);
 
         CodeUpdated {
             admin,
-            new_wasm_hash,
+            new_wasm_hash: pending.new_wasm_hash,
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Cancel a pending bytecode upgrade. Admin only.
+    pub fn cancel_code_upgrade(env: Env) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let pending: PendingCodeUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCodeUpgrade)
+            .ok_or(EscrowError::NoPendingCodeUpgrade)?;
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingCodeUpgrade);
+        Self::extend_instance(&env);
+
+        CodeUpgradeCancelled {
+            admin,
+            cancelled_wasm_hash: pending.new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read the pending bytecode upgrade, if any (view).
+    pub fn pending_code_upgrade(env: Env) -> Option<PendingCodeUpgrade> {
+        env.storage().instance().get(&DataKey::PendingCodeUpgrade)
     }
 
     /// Pause or resume escrow operations. Admin only.
@@ -1917,6 +2038,9 @@ mod hardening_test;
 
 #[cfg(test)]
 mod token_allowlist_test;
+
+#[cfg(test)]
+mod code_upgrade_test;
 
 #[cfg(test)]
 mod admin_events_test;

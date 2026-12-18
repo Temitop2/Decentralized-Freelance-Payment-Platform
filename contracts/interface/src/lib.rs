@@ -118,6 +118,10 @@ pub enum EscrowError {
     /// A non-zero milestone deadline must be in the future and no later than
     /// the escrow expiry.
     InvalidMilestoneDeadline = 28,
+    /// There is no staged bytecode upgrade to apply or cancel.
+    NoPendingCodeUpgrade = 29,
+    /// The bytecode upgrade timelock has not elapsed yet.
+    CodeUpgradeTimelockActive = 30,
 }
 
 // ---------------------------------------------------------------------------

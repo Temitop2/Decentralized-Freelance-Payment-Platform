@@ -50,6 +50,8 @@ export const KNOWN_EVENTS = new Set([
   "arbitrator_added",
   "arbitrator_removed",
   "code_updated",
+  "code_upgrade_proposed",
+  "code_upgrade_cancelled",
   "dispute_contract_updated",
   "dispute_contract_proposed",
   "dispute_contract_cancelled",

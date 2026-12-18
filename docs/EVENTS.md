@@ -137,7 +137,9 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 | `DisputeContractProposed` | `dispute_contract_proposed` | `admin: Address` | `new_contract: Address`, `effective_at: u64` | `set_dispute_contract` — admin schedules a dispute-contract rotation with a timelock (`effective_at`). |
 | `DisputeContractCancelled` | `dispute_contract_cancelled` | `admin: Address` | `cancelled_contract: Address` | `cancel_dispute_contract_change` — admin cancels a pending dispute-contract proposal. |
 | `DisputeContractUpdated` | `dispute_contract_updated` | `admin: Address` | `old_contract: Address`, `new_contract: Address` | `apply_dispute_contract` — admin applies a proposed dispute-contract rotation after `effective_at`; only then does `resolve` authority change. |
-| `CodeUpdated` | `code_updated` | `admin: Address` | `new_wasm_hash: BytesN<32>` | `set_code` — admin upgrades the escrow contract WASM bytecode in place. |
+| `CodeUpgradeProposed` | `code_upgrade_proposed` | `admin: Address` | `new_wasm_hash: BytesN<32>`, `effective_at: u64` | `set_code` — admin stages a bytecode upgrade; nothing changes until `effective_at` (two days later). A new proposal replaces the pending one and restarts the timelock. |
+| `CodeUpgradeCancelled` | `code_upgrade_cancelled` | `admin: Address` | `cancelled_wasm_hash: BytesN<32>` | `cancel_code_upgrade` — admin drops the pending bytecode upgrade. |
+| `CodeUpdated` | `code_updated` | `admin: Address` | `new_wasm_hash: BytesN<32>` | `apply_code_upgrade` — admin switches the escrow contract to the staged WASM bytecode in place, once `effective_at` has passed. |
 
 > **Partial release accounting.** `MilestoneReleased` is emitted by **both**
 > `release_milestone` and `release_partial`, and its `amount` is the sum paid by
@@ -190,7 +192,9 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 | `Unpaused` | `unpaused` | `admin: Address` | none | `unpause`: admin resumes dispute operations. |
 | `ArbitratorAdded` | `arbitrator_added` | `admin: Address` | `arbitrator: Address`, `panel_size: u32` | `add_arbitrator` — admin adds an arbitrator seat to the panel. Does **not** bump `panel_version`, so existing votes stay valid. |
 | `ArbitratorRemoved` | `arbitrator_removed` | `admin: Address` | `arbitrator: Address`, `panel_size: u32` | `remove_arbitrator` — admin removes an arbitrator seat (refuses to shrink the panel below the current threshold) and bumps `panel_version`, invalidating prior votes. |
-| `CodeUpdated` | `code_updated` | `admin: Address` | `new_wasm_hash: BytesN<32>` | `set_code` — admin upgrades the dispute contract WASM bytecode in place. |
+| `CodeUpgradeProposed` | `code_upgrade_proposed` | `admin: Address` | `new_wasm_hash: BytesN<32>`, `effective_at: u64` | `set_code` — admin stages a bytecode upgrade; nothing changes until `effective_at` (two days later). A new proposal replaces the pending one and restarts the timelock. |
+| `CodeUpgradeCancelled` | `code_upgrade_cancelled` | `admin: Address` | `cancelled_wasm_hash: BytesN<32>` | `cancel_code_upgrade` — admin drops the pending bytecode upgrade. |
+| `CodeUpdated` | `code_updated` | `admin: Address` | `new_wasm_hash: BytesN<32>` | `apply_code_upgrade` — admin switches the dispute contract to the staged WASM bytecode in place, once `effective_at` has passed. |
 
 > `ThresholdUpdated` is emitted by `set_threshold` only, after the new value is
 > validated and stored. `set_panel` also writes a threshold and emits
