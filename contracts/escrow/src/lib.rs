@@ -19,6 +19,10 @@
 //! - `resolve` is callable only by the dispute contract registered in `init`.
 //! - Rotating the dispute contract is two-step and timelocked: `set_dispute_contract`
 //!   proposes, `apply_dispute_contract` applies after the timelock.
+//! - Once the admin allowlists a token with `set_allowed_token`, `create` and
+//!   `fund` accept only listed tokens. Only standard SEP-41 / Stellar Asset
+//!   Contract tokens belong on the list: `fund` also rejects a fee-on-transfer
+//!   token by checking the balance it received.
 //! - The admin can upgrade the contract bytecode in place with `set_code`; the
 //!   contract address and all storage (escrows, balances held) are preserved.
 //! - Persistent and instance storage entries are TTL-extended on every mutation
@@ -108,6 +112,11 @@ pub enum DataKey {
     DisputeBond(u64),
     /// The only address `init` accepts as admin, set by the constructor.
     ExpectedAdmin,
+    /// Set once the admin has allowlisted a token. From then on `create` and
+    /// `fund` accept only allowlisted tokens (see `set_allowed_token`).
+    TokenAllowlistActive,
+    /// Whether a token address is on the allowlist.
+    AllowedToken(Address),
     /// Amount of a milestone returned to the client, by (escrow id, index).
     MilestoneRefund(u64, u32),
 }
@@ -328,6 +337,17 @@ pub struct DisputeTimeoutUpdated {
     pub new_timeout: u64,
 }
 
+/// Admin added a token to, or removed it from, the escrow token allowlist
+/// (see `docs/EVENTS.md`). Emitted only when the listing actually changes.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenAllowlistUpdated {
+    #[topic]
+    pub admin: Address,
+    pub token: Address,
+    pub allowed: bool,
+}
+
 /// Admin paused escrow operations.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -483,6 +503,68 @@ impl EscrowContract {
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Add a token to, or remove it from, the escrow token allowlist. Admin only.
+    ///
+    /// The allowlist starts inactive, so a deployment upgraded from an earlier
+    /// version keeps accepting tokens until the admin configures it. The first
+    /// call that allows a token activates it; from then on `create` and `fund`
+    /// return `UnsupportedToken` for any token that is not listed. It stays
+    /// active when the last token is removed, so emptying the list blocks new
+    /// escrows instead of reopening them. Funds already held are unaffected:
+    /// release, resolve and reclaim never consult the allowlist.
+    ///
+    /// Only standard SEP-41 tokens (in practice Stellar Asset Contracts such as
+    /// USDC and native XLM) belong on the list. The escrow moves exact nominal
+    /// amounts, so rebasing, reentrant or otherwise non-standard tokens must
+    /// stay off it; `fund` also measures the balance change and rejects a
+    /// fee-on-transfer token. The token must be a contract address other than
+    /// this contract, otherwise `UnsupportedToken`.
+    pub fn set_allowed_token(env: Env, token: Address, allowed: bool) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        if token == env.current_contract_address() || !Self::is_contract_address(&env, &token) {
+            return Err(EscrowError::UnsupportedToken);
+        }
+        let key = DataKey::AllowedToken(token.clone());
+        let was_allowed: bool = env.storage().instance().get(&key).unwrap_or(false);
+        if allowed {
+            env.storage().instance().set(&key, &true);
+            env.storage()
+                .instance()
+                .set(&DataKey::TokenAllowlistActive, &true);
+        } else {
+            env.storage().instance().remove(&key);
+        }
+        Self::extend_instance(&env);
+        if was_allowed != allowed {
+            TokenAllowlistUpdated {
+                admin,
+                token,
+                allowed,
+            }
+            .publish(&env);
+        }
+        Ok(())
+    }
+
+    /// Whether `create` and `fund` currently accept `token`: true for a listed
+    /// token, and for every token while the allowlist is still inactive.
+    pub fn is_token_allowed(env: Env, token: Address) -> bool {
+        Self::token_is_accepted(&env, &token)
+    }
+
+    /// Whether the token allowlist is enforced (see [`set_allowed_token`]).
+    pub fn token_allowlist_active(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::TokenAllowlistActive)
+            .unwrap_or(false)
     }
 
     /// Forfeit the dispute bond of a `Disputed` escrow to `recipient` (admin
@@ -719,6 +801,9 @@ impl EscrowContract {
     ) -> Result<u64, EscrowError> {
         Self::require_not_paused(&env)?;
         client.require_auth();
+        if !Self::token_is_accepted(&env, &token) {
+            return Err(EscrowError::UnsupportedToken);
+        }
 
         if milestones.is_empty() {
             return Err(EscrowError::InvalidMilestones);
@@ -878,6 +963,10 @@ impl EscrowContract {
         }
         if env.ledger().timestamp() >= escrow.expiry {
             return Err(EscrowError::InvalidExpiry);
+        }
+        // A token removed from the allowlist after `create` cannot be funded.
+        if !Self::token_is_accepted(&env, &escrow.token) {
+            return Err(EscrowError::UnsupportedToken);
         }
 
         // Effects before interaction.
@@ -1534,6 +1623,32 @@ impl EscrowContract {
     /// Reject dispute-contract addresses that could never authorise `resolve`
     /// (accounts, the zero contract address) or that are privileged/self
     /// addresses (the admin, this escrow contract).
+    /// Whether `address` is a non-zero contract address (its strkey starts with 'C').
+    fn is_contract_address(env: &Env, address: &Address) -> bool {
+        let strkey = address.to_string();
+        if strkey.len() != STRKEY_LEN {
+            return false;
+        }
+        let mut buf = [0u8; STRKEY_LEN as usize];
+        strkey.copy_into_slice(&mut buf);
+        buf[0] == b'C' && *address != Address::from_str(env, ZERO_CONTRACT_STRKEY)
+    }
+
+    /// Whether the token allowlist lets `token` through (always, while inactive).
+    fn token_is_accepted(env: &Env, token: &Address) -> bool {
+        let active: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenAllowlistActive)
+            .unwrap_or(false);
+        !active
+            || env
+                .storage()
+                .instance()
+                .get(&DataKey::AllowedToken(token.clone()))
+                .unwrap_or(false)
+    }
+
     fn validate_dispute_contract(
         env: &Env,
         admin: &Address,
@@ -1799,6 +1914,9 @@ pub fn validate_resolution_split(
 
 #[cfg(test)]
 mod hardening_test;
+
+#[cfg(test)]
+mod token_allowlist_test;
 
 #[cfg(test)]
 mod admin_events_test;

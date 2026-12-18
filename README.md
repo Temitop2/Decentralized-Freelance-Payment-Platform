@@ -135,6 +135,7 @@ state machine, cross-contract calls, and the backend's role — see
 | `set_dispute_timeout(timeout_seconds)` | Admin-only; configures the timeout for future disputes, 1 second to 365 days (default: 7 days) |
 | `set_dispute_bond(bond_amount)` | Admin-only; sets the refundable dispute bond in token base units (0 disables; default 0) |
 | `set_max_active_disputes(limit)` | Admin-only; sets the per-address concurrent open-dispute limit (0 disables; default 5) |
+| `set_allowed_token(token, allowed)` | Admin-only; lists or delists a token. The first listing activates the allowlist, after which `create` and `fund` reject unlisted tokens (`UnsupportedToken`). Read `is_token_allowed(token)` and `token_allowlist_active()` |
 | `forfeit_dispute_bond(escrow_id, recipient)` | Admin-only; forfeits a `Disputed` escrow's refundable bond to `recipient` for a frivolous dispute |
 | `create(client, freelancer, token, milestones, expiry)` | Creates an unfunded escrow and returns its id |
 | `update_milestones(escrow_id, milestones)` | Client-only milestone editing, before funding |

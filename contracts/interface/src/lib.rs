@@ -112,7 +112,8 @@ pub enum EscrowError {
     InvalidDisputeBond = 25,
     /// There is no bond left to forfeit for this escrow.
     NoDisputeBond = 26,
-    /// The token delivered less or more than the amount transferred.
+    /// The token is not usable: it is not on the admin's token allowlist, or it
+    /// delivered less or more than the amount transferred.
     UnsupportedToken = 27,
     /// A non-zero milestone deadline must be in the future and no later than
     /// the escrow expiry.
