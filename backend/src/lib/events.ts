@@ -55,6 +55,9 @@ export const KNOWN_EVENTS = new Set([
   "escrow_contract_proposed",
   "escrow_contract_updated",
   "escrow_contract_cancelled",
+  "paused",
+  "unpaused",
+  "panel_updated",
 ]);
 
 export interface ContractEventLike {

@@ -108,6 +108,8 @@ pub enum DataKey {
     DisputeBond(u64),
     /// The only address `init` accepts as admin, set by the constructor.
     ExpectedAdmin,
+    /// Amount of a milestone returned to the client, by (escrow id, index).
+    MilestoneRefund(u64, u32),
 }
 
 /// A queued dispute-contract rotation awaiting its timelock.
@@ -324,6 +326,22 @@ pub struct DisputeTimeoutUpdated {
     pub admin: Address,
     pub old_timeout: u64,
     pub new_timeout: u64,
+}
+
+/// Admin paused escrow operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin resumed escrow operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
 }
 
 /// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
@@ -651,6 +669,8 @@ impl EscrowContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &true);
         Self::extend_instance(&env);
+
+        Paused { admin }.publish(&env);
         Ok(())
     }
 
@@ -663,6 +683,8 @@ impl EscrowContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &false);
         Self::extend_instance(&env);
+
+        Unpaused { admin }.publish(&env);
         Ok(())
     }
 
@@ -1112,6 +1134,7 @@ impl EscrowContract {
         // Effects before interaction: settle every unreleased milestone so no
         // milestone looks payable after the terminal refund.
         let refunded_milestones = Self::settle_refunded_milestones(&mut escrow)?;
+        Self::record_refunds(&env, escrow_id, &refunded_milestones);
         escrow.status = EscrowStatus::Refunded;
         Self::save(&env, escrow_id, &escrow);
 
@@ -1287,6 +1310,7 @@ impl EscrowContract {
         // Effects before interaction: settle every unreleased milestone so no
         // milestone looks payable after the terminal refund.
         let refunded_milestones = Self::settle_refunded_milestones(&mut escrow)?;
+        Self::record_refunds(&env, escrow_id, &refunded_milestones);
         escrow.status = EscrowStatus::Refunded;
         Self::save(&env, escrow_id, &escrow);
 
@@ -1389,6 +1413,7 @@ impl EscrowContract {
         Self::save(&env, escrow_id, &escrow);
 
         if amount > 0 {
+            Self::record_refund(&env, escrow_id, milestone_index, amount);
             let contract = env.current_contract_address();
             token::Client::new(&env, &escrow.token).transfer(&contract, &escrow.client, &amount);
         }
@@ -1400,6 +1425,18 @@ impl EscrowContract {
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Amount of a milestone returned to the client by a reclaim or a terminal
+    /// refund (view).
+    ///
+    /// A settled milestone always shows `released_amount == amount`, even when
+    /// the remainder went back to the client. The freelancer was paid
+    /// `released_amount` minus this value. Returns `0` for a milestone that was
+    /// never refunded.
+    pub fn refunded_amount(env: Env, escrow_id: u64, milestone_index: u32) -> i128 {
+        let key = DataKey::MilestoneRefund(escrow_id, milestone_index);
+        env.storage().persistent().get(&key).unwrap_or(0)
     }
 
     /// Read escrow state (view).
@@ -1520,6 +1557,22 @@ impl EscrowContract {
             return Err(EscrowError::InvalidDisputeContract);
         }
         Ok(())
+    }
+
+    fn record_refund(env: &Env, escrow_id: u64, index: u32, amount: i128) {
+        let key = DataKey::MilestoneRefund(escrow_id, index);
+        env.storage().persistent().set(&key, &amount);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn record_refunds(env: &Env, escrow_id: u64, refunded: &Vec<(u32, i128)>) {
+        for (index, amount) in refunded.iter() {
+            if amount > 0 {
+                Self::record_refund(env, escrow_id, index, amount);
+            }
+        }
     }
 
     /// Mark every unreleased milestone as settled (fully released) and return
@@ -1746,3 +1799,6 @@ pub fn validate_resolution_split(
 
 #[cfg(test)]
 mod hardening_test;
+
+#[cfg(test)]
+mod admin_events_test;

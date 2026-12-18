@@ -182,6 +182,33 @@ pub struct ArbitratorRemoved {
     pub panel_size: u32,
 }
 
+/// Admin paused dispute operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin resumed dispute operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin replaced the whole panel and threshold with `set_panel`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanelUpdated {
+    #[topic]
+    pub admin: Address,
+    pub panel_size: u32,
+    pub threshold: u32,
+    pub panel_version: u32,
+}
+
 /// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -300,6 +327,14 @@ impl DisputeContract {
             .instance()
             .set(&DataKey::PanelVersion, &next_version);
         Self::extend_instance(&env);
+
+        PanelUpdated {
+            admin,
+            panel_size: arbitrators.len(),
+            threshold,
+            panel_version: next_version,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -459,6 +494,8 @@ impl DisputeContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &true);
         Self::extend_instance(&env);
+
+        Paused { admin }.publish(&env);
         Ok(())
     }
 
@@ -471,6 +508,8 @@ impl DisputeContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &false);
         Self::extend_instance(&env);
+
+        Unpaused { admin }.publish(&env);
         Ok(())
     }
 
@@ -484,7 +523,8 @@ impl DisputeContract {
     /// Raise a dispute for a frozen escrow.
     ///
     /// Verifies against the escrow contract that the escrow is `Disputed` and the
-    /// caller is a participant. Returns the dispute ID.
+    /// caller is a participant. The escrow must also report this contract as its
+    /// dispute contract, otherwise `EscrowRejected`. Returns the dispute ID.
     pub fn raise(
         env: Env,
         escrow_id: u64,
@@ -512,6 +552,15 @@ impl DisputeContract {
             .try_get(&escrow_id)
             .map_err(|_| DisputeError::EscrowNotFound)?
             .map_err(|_| DisputeError::EscrowNotFound)?;
+        // The escrow has to name this contract as its resolver. Otherwise any
+        // contract that reports a `Disputed` escrow could fill dispute storage.
+        let resolver: Address = EscrowClient::new(&env, &escrow_contract)
+            .try_dispute_contract()
+            .map_err(|_| DisputeError::EscrowRejected)?
+            .map_err(|_| DisputeError::EscrowRejected)?;
+        if resolver != env.current_contract_address() {
+            return Err(DisputeError::EscrowRejected);
+        }
         if escrow.status != EscrowStatus::Disputed {
             return Err(DisputeError::EscrowNotDisputed);
         }
@@ -903,3 +952,9 @@ impl DisputeContract {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod escrow_check_test;
+
+#[cfg(test)]
+mod admin_events_test;

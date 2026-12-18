@@ -72,7 +72,6 @@ Silent methods (no event emitted):
 | Method | Effect |
 |--------|--------|
 | `init(admin, dispute_contract)` | One-shot setup of admin and the only allowed dispute contract. |
-| `pause()` / `unpause()` | Admin toggles the pause flag. No event is emitted; read `is_paused()` (or the backend readiness check) to observe it. |
 
 All other mutating escrow methods emit exactly one event from the table below,
 with two documented exceptions listed in the notes after the table.
@@ -99,18 +98,15 @@ Silent methods (no event emitted):
 | Method | Effect |
 |--------|--------|
 | `init(admin, arbitrators, threshold)` | One-shot setup; initializes `panel_version = 0`. |
-| `set_panel(arbitrators, threshold)` | Admin replaces the whole panel + threshold and bumps `panel_version`; emits no event of its own. |
-| `pause()` / `unpause()` | Admin toggles the pause flag; read `is_paused()`. |
 
 ### Reputation — state and configuration
 
 `contracts/reputation` defines `Rating`, `Aggregate`, and `ReputationError` but no
 status enum. `submit(rater, ratee, escrow_id, score)` records one rating per
 `(rater, escrow_id)` for a `Completed` escrow and updates the ratee's weighted
-aggregate. Silent methods: `init(admin, escrow_contract)` and
-`set_escrow_contract(escrow_contract)` (admin-only; no event). Reputation has no
-pause, no timelock and no other configuration events. `set_code` upgrades it and
-emits `CodeUpdated`.
+aggregate. `init(admin, escrow_contract)` is silent. `set_escrow_contract` is
+timelocked and emits the `EscrowContract*` events, `pause()` / `unpause()` emit
+`Paused` / `Unpaused`, and `set_code` emits `CodeUpdated`.
 
 ## Escrow — `contracts/escrow`
 
@@ -131,6 +127,8 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 | `DisputeBondUpdated` | `dispute_bond_updated` | `admin: Address` | `old_bond: i128`, `new_bond: i128` | `set_dispute_bond` — admin changes the refundable dispute bond in token base units (`>= 0`; `0` disables bonds). |
 | `DisputeLimitUpdated` | `dispute_limit_updated` | `admin: Address` | `old_limit: u32`, `new_limit: u32` | `set_max_active_disputes` — admin changes the per-address concurrent open-dispute limit (`0` disables the limit). |
 | `DisputeTimeoutUpdated` | `dispute_timeout_updated` | `admin: Address` | `old_timeout: u64`, `new_timeout: u64` | `set_dispute_timeout`: admin changes the dispute timelock in seconds (`1` to 365 days) for future disputes. |
+| `Paused` | `paused` | `admin: Address` | none | `pause`: admin pauses escrow operations. |
+| `Unpaused` | `unpaused` | `admin: Address` | none | `unpause`: admin resumes escrow operations. |
 | `Resolved` | `resolved` | `escrow_id: u64` | `client_share: i128`, `freelancer_share: i128` | `resolve` (callable only by the registered dispute contract) — distributes the unreleased balance between client and freelancer, marks every milestone fully released, and moves `Disputed` → `Completed`. Shares must be non-negative and sum to the remaining balance. |
 | `Refunded` | `refunded` | `escrow_id: u64` | `client: Address`, `amount: i128` | `reclaim_expired` (`Active` past escrow `expiry`) or `reclaim_after_dispute_timeout` (`Disputed` past its dispute deadline, client auth) — returns unreleased balance to client; `Active`/`Disputed` → `Refunded`. `reclaim_milestone` does **not** emit this event even when it closes the escrow. |
 | `MilestoneRefunded` | `milestone_refunded` | `escrow_id: u64` | `index: u32`, `amount: i128` | Emitted once per unreleased milestone by `reclaim_expired` or `reclaim_after_dispute_timeout` before the aggregate `Refunded` event; the milestone is settled in full and `amount` is the remainder returned to the client. |
@@ -151,7 +149,9 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 > even though `amount` is only the remainder refunded by that call — anything
 > released earlier stays with the freelancer and is not clawed back. Do not
 > accumulate it as a payment; the indexer sets `Milestone.releasedAmount` to the
-> milestone's full amount.
+> milestone's full amount. The contract keeps the refunded part in
+> `refunded_amount(escrow_id, index)`, so the freelancer's share of a settled
+> milestone is `released_amount` minus that value.
 >
 > **What `resolve` emits.** `escrow.resolve` emits `resolved` (plus
 > `dispute_bond_refunded` when a bond was recorded and is `> 0`), and sets every
@@ -184,13 +184,16 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 | `Approved` | `approved` | `dispute_id: u64` | `escrow_id: u64`, `arbitrator: Address`, `panel_version: u32`, `client_share: i128`, `freelancer_share: i128` | `approve` — panel arbitrator records a vote for a proposed split under the current `panel_version` (re-voting replaces that arbitrator's vote for the same key). The first accepted approval moves the dispute `Raised` → `UnderReview`; later approvals keep it `UnderReview`. The indexer upserts it into `DisputeApproval`, deduplicated by `(dispute, panel_version, arbitrator)`. |
 | `DisputeResolved` | `dispute_resolved` | `escrow_id: u64` | `dispute_id: u64`, `client_share: i128`, `freelancer_share: i128` | `arbitrate` — final threshold approval met and `escrow.resolve` succeeds; dispute `Raised`/`UnderReview` → `Resolved`, escrow `Disputed` → `Completed`. Held funds are distributed in `escrow.resolve` (emits escrow `Resolved` + optional `DisputeBondRefunded`). |
 | `ThresholdUpdated` | `threshold_updated` | `admin: Address` | `old_threshold: u32`, `new_threshold: u32` | `set_threshold` — admin updates the panel approval threshold; validated to `1..=panel.len()`. |
+| `PanelUpdated` | `panel_updated` | `admin: Address` | `panel_size: u32`, `threshold: u32`, `panel_version: u32` | `set_panel`: admin replaces the whole panel and threshold; `panel_version` is the new version. |
+| `Paused` | `paused` | `admin: Address` | none | `pause`: admin pauses dispute operations. |
+| `Unpaused` | `unpaused` | `admin: Address` | none | `unpause`: admin resumes dispute operations. |
 | `ArbitratorAdded` | `arbitrator_added` | `admin: Address` | `arbitrator: Address`, `panel_size: u32` | `add_arbitrator` — admin adds an arbitrator seat to the panel. Does **not** bump `panel_version`, so existing votes stay valid. |
 | `ArbitratorRemoved` | `arbitrator_removed` | `admin: Address` | `arbitrator: Address`, `panel_size: u32` | `remove_arbitrator` — admin removes an arbitrator seat (refuses to shrink the panel below the current threshold) and bumps `panel_version`, invalidating prior votes. |
 | `CodeUpdated` | `code_updated` | `admin: Address` | `new_wasm_hash: BytesN<32>` | `set_code` — admin upgrades the dispute contract WASM bytecode in place. |
 
 > `ThresholdUpdated` is emitted by `set_threshold` only, after the new value is
-> validated and stored. `set_panel` also writes a threshold but emits no event of
-> its own; it bumps `panel_version()` instead. `add_arbitrator` and
+> validated and stored. `set_panel` also writes a threshold and emits
+> `PanelUpdated` instead, which carries the new `panel_version`. `add_arbitrator` and
 > `remove_arbitrator` change one seat at a time and emit the events above.
 > `remove_arbitrator` bumps the panel version (like `set_panel`); `add_arbitrator`
 > does not, so votes already cast stay valid when a seat is added.
@@ -217,6 +220,8 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 | `EscrowContractProposed` | `escrow_contract_proposed` | `admin: Address` | `new_contract: Address`, `effective_at: u64` | `set_escrow_contract`: admin proposes a new trusted escrow contract, starting the rotation timelock. |
 | `EscrowContractUpdated` | `escrow_contract_updated` | `admin: Address` | `old_contract: Address`, `new_contract: Address` | `apply_escrow_contract`: admin activates the proposed escrow contract after the timelock expires. |
 | `EscrowContractCancelled` | `escrow_contract_cancelled` | `admin: Address` | `cancelled_contract: Address` | `cancel_escrow_contract_change`: admin cancels a queued escrow contract rotation. |
+| `Paused` | `paused` | `admin: Address` | none | `pause`: admin stops new ratings; `submit` fails with `Paused` and reads keep working. |
+| `Unpaused` | `unpaused` | `admin: Address` | none | `unpause`: admin resumes ratings. |
 | `Rated` | `rated` | `escrow_id: u64` | `rater: Address`, `ratee: Address`, `score: u32`, `count: u64`, `total_score: u64` | `submit` — client or freelancer rates the counterparty on a `Completed` escrow; records one-time `(escrow_id, rater)` rating and updates the ratee's weighted aggregate. |
 | `CodeUpdated` | `code_updated` | `admin: Address` | `new_wasm_hash: BytesN<32>` | `set_code`: admin upgrades the reputation contract WASM bytecode in place. |
 
