@@ -200,7 +200,7 @@ return an **unsigned XDR** for the client to sign, and never a key.
 | `PUT` | `/api/users/me` | ✅ | Update your own profile |
 | `GET` | `/api/jobs` | — | List jobs with status + `tag` filters and pagination. Returns `{ data, pagination: { total, page, limit, totalPages, hasMore } }` |
 | `GET` | `/api/jobs/tags` | — | The curated skill-tag taxonomy |
-| `GET` | `/api/jobs/saved` | ✅ | The caller's bookmarked jobs, newest first |
+| `GET` | `/api/jobs/saved` | ✅ | The caller's bookmarked jobs, newest first, paged with `page` and `limit` (max 100) |
 | `POST` | `/api/jobs/:id/save` | ✅ | Bookmark a job (idempotent) |
 | `DELETE` | `/api/jobs/:id/save` | ✅ | Remove a bookmark |
 | `POST` | `/api/jobs` | ✅ | Create the off-chain job record |
